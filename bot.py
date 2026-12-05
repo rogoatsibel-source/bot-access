@@ -1,3 +1,4 @@
+import os
 from threading import Thread
 import discord
 from discord.ext import commands
@@ -21,7 +22,7 @@ def home():
 
 
 def run_web():
-  port = 10000
+  port = int(os.environ.get('PORT', 10000))
   app.run(host='0.0.0.0', port=port, use_reloader=False)
 
 
@@ -185,6 +186,8 @@ async def fake_cmd(ctx, *, text: str = None):
 
 
 keep_alive()
-bot.run(
-    'MTU0Mjc3NjcwOTMxNTY5MDUzNw.GXPU4m.5QJToGIzsFZ6YtMUYwMqOubcB1zJo9VVJK19i0'
-)
+TOKEN = (
+    os.environ.get('DISCORD_TOKEN')
+    or 'MTU0Mjc3NjcwOTMxNTY5MDUzNw.GQDAJ0.HC1Ks7-Fz2CNpa9uawfAjGF2usUBAziu3_vXpA'
+).strip()
+bot.run(TOKEN)
