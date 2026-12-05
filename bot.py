@@ -190,5 +190,5 @@ async def fake_cmd(ctx, *, text: str = None):
 
 keep_alive()
 bot.run(
-    'MTU0Mjc3NjcwOTMxNTY5MDUzNw.Gn9zVO.jDd6eSBCQHEsdFf3Ryy_2MbUDquq01TGGafqV4'
+    'MTU0Mjc3NjcwOTMxNTY5MDUzNw.GCOIoS.420yMv5KGjz4zlN6gs3hxdDEc70qvk4_lmEzfQ'
 )
