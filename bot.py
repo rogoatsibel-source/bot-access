@@ -1,4 +1,3 @@
-import os
 from threading import Thread
 import discord
 from discord.ext import commands
@@ -22,8 +21,8 @@ def home():
 
 
 def run_web():
-  port = int(os.environ.get('PORT', 8080))
-  app.run(host='0.0.0.0', port=port)
+  port = 10000
+  app.run(host='0.0.0.0', port=port, use_reloader=False)
 
 
 def keep_alive():
@@ -149,7 +148,6 @@ async def fake_cmd(ctx, *, text: str = None):
   if ctx.author.id != TARGET_ADMIN_ID:
     return
 
-  # Lưu lại file ảnh và tin nhắn đang được reply (nếu có) trước khi xóa lệnh
   image_file = None
   if ctx.message.attachments:
     try:
@@ -171,7 +169,6 @@ async def fake_cmd(ctx, *, text: str = None):
   except Exception:
     pass
 
-  # Trường hợp 1: Gõ !fake kèm chữ hoặc đính kèm ảnh -> Bot nhắn lại y hệt
   if text or image_file:
     if replied_msg:
       await replied_msg.reply(content=text, file=image_file)
@@ -179,7 +176,6 @@ async def fake_cmd(ctx, *, text: str = None):
       await ctx.send(content=text, file=image_file)
     return
 
-  # Trường hợp 2: Chỉ gõ !fake -> Mở bảng chọn màu viền Embed
   embed = discord.Embed(
       title='🎨 TẠO KHUNG TIN NHẮN FAKE',
       description='Chọn màu viền bên dưới để tạo khung tin nhắn (hỗ trợ ảnh):',
@@ -190,5 +186,5 @@ async def fake_cmd(ctx, *, text: str = None):
 
 keep_alive()
 bot.run(
-    'MTU0Mjc3NjcwOTMxNTY5MDUzNw.Gn9zVO.jDd6eSBCQHEsdFf3Ryy_2MbUDquq01TGGafqV4'
+    'MTU0Mjc3NjcwOTMxNTY5MDUzNw.GXPU4m.5QJToGIzsFZ6YtMUYwMqOubcB1zJo9VVJK19i0'
 )
