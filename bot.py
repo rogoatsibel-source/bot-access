@@ -186,8 +186,4 @@ async def fake_cmd(ctx, *, text: str = None):
 
 
 keep_alive()
-TOKEN = (
-    os.environ.get('DISCORD_TOKEN')
-    or 'MTU0Mjc3NjcwOTMxNTY5MDUzNw.GQDAJ0.HC1Ks7-Fz2CNpa9uawfAjGF2usUBAziu3_vXpA'
-).strip()
-bot.run(TOKEN)
+bot.run(os.environ['DISCORD_TOKEN'].strip())
