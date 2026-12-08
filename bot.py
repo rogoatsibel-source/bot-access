@@ -5,6 +5,7 @@ import json
 import os
 import re
 from threading import Thread
+import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
@@ -615,169 +616,213 @@ class PremiumRatingView(discord.ui.View):
     return btn
 
 
-# ================= VIEW NÚT DUYỆT LINK VĨNH CỮU =================
+# ================= XỬ LÝ DUYỆT LINK (BỀN VỮNG KỂ CẢ KHI RESTART) =================
+async def handle_approve_link_interaction(
+    interaction: discord.Interaction, explicit_item_id: str | None = None
+) -> None:
+  await interaction.response.defer(ephemeral=True, thinking=True)
+
+  try:
+    user = interaction.user
+    user_id = user.id
+    user_str_id = str(user_id)
+    today_str = now_vn().date().isoformat()
+    reset_left = get_resets_after_str()
+    user_data = load_user_emails()
+
+    if user_str_id not in user_data:
+      msg_no_mail = (
+          "⛔ **EMAIL NOT REGISTERED**\n"
+          f"> **👤 Member:** {user.mention}\n"
+          "> **✉️ Email:** `Not registered`\n"
+          f"> **⏳ Action:** Register your Gmail at {MAIL_CHANNEL_MENTION}"
+          " first to approve links"
+      )
+      await interaction.followup.send(msg_no_mail, ephemeral=True)
+      return
+
+    target_email = user_data[user_str_id]
+    is_admin = user_id == ADMIN_DISCORD_ID
+
+    bonus_data = load_json(BONUS_FILE)
+    actual_limit = (
+        999999
+        if is_admin
+        else bonus_data.get(user_str_id, DEFAULT_DAILY_LIMIT)
+    )
+
+    if (
+        user_id not in user_limits
+        or user_limits[user_id]["date"] != today_str
+    ):
+      user_limits[user_id] = {"date": today_str, "count": 0}
+
+    if not is_admin and user_limits[user_id]["count"] >= actual_limit:
+      msg_limit = (
+          "⛔ **DAILY APPROVAL LIMIT REACHED**\n"
+          f"> **👤 Member:** {user.mention}\n"
+          f"> **📧 Email:** `{target_email}`\n"
+          f"> **⏳ Remaining approvals:** `0 - resets after {reset_left}`"
+      )
+      await interaction.followup.send(msg_limit, ephemeral=True)
+      return
+
+    target_item_id = explicit_item_id
+    map_data = load_json(MESSAGE_MAP_FILE)
+    pending_data = load_json(PENDING_UPLOAD_FILE)
+
+    if not target_item_id and interaction.message:
+      mapped = map_data.get(str(interaction.message.id))
+      if isinstance(mapped, dict):
+        target_item_id = mapped.get("item_id")
+      elif isinstance(mapped, str):
+        target_item_id = mapped
+
+    # Fallback: đọc thẳng link Drive từ nội dung tin nhắn nếu file JSON bị reset sau restart
+    if not target_item_id and interaction.message and interaction.message.content:
+      target_item_id = extract_drive_id(interaction.message.content)
+
+    if not target_item_id and pending_data:
+      keys = list(pending_data.keys())
+      if keys:
+        target_item_id = keys[-1]
+
+    if not target_item_id:
+      await interaction.followup.send(
+          "❌ Không tìm thấy thông tin tệp Drive cho nút bấm này.",
+          ephemeral=True,
+      )
+      return
+
+    already_in_drive = await asyncio.to_thread(
+        email_already_in_drive_permissions, target_item_id, target_email
+    )
+    if already_in_drive or (
+        not is_admin and has_already_received_access(user_id, target_item_id)
+    ):
+      mark_access_granted(user_id, target_item_id)
+      await interaction.followup.send(
+          "*You already have access to this link... 😅*",
+          ephemeral=True,
+      )
+      return
+
+    ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
+        target_item_id, target_email
+    )
+    if not ok:
+      await interaction.followup.send(
+          f"❌ Lỗi hệ thống Drive: `{is_folder_or_err}`", ephemeral=True
+      )
+      return
+
+    if not is_admin:
+      user_limits[user_id]["count"] += 1
+    mark_access_granted(user_id, target_item_id)
+
+    remaining_val = (
+        "∞"
+        if is_admin
+        else max(0, actual_limit - user_limits[user_id]["count"])
+    )
+
+    saved_meta = pending_data.get(target_item_id, {})
+    display_name = saved_meta.get("item_name") or item_name
+    display_link = saved_meta.get("drive_link") or web_link
+
+    approved_reply = (
+        "✅ **DRIVE ACCESS APPROVED**\n"
+        f"> > **👤 Approved by:** {user.mention}\n"
+        f"> > **📂 Item:** [{display_name}]({display_link})\n"
+        f"> > **✉️ Email:** `{target_email}`\n"
+        f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
+        f" {reset_left})`"
+    )
+    await interaction.followup.send(approved_reply, ephemeral=True)
+
+    try:
+      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
+          ADMIN_DISCORD_ID
+      )
+      if admin_user:
+        approved_at_str = now_vn().strftime("%H:%M - %d/%m/%Y")
+        suspect_tag = " 🚨 *(SUSPECT)*" if is_suspect_user(user_id) else ""
+        admin_log_msg = (
+            "📋 **DRIVE ACCESS STATUS**\n"
+            f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
+            f"> > **📂 Item:** [{display_name}]({display_link})\n"
+            f"> > **📧 Registered email:** `{target_email}`\n"
+            f"> > **🕒 Approved at:** `{approved_at_str}`"
+        )
+        await admin_user.send(admin_log_msg)
+    except Exception as e:
+      print(f"[Admin DM Notification Error]: {e}")
+
+  except Exception as e:
+    print(f"[Button Error]: {e}")
+    try:
+      await interaction.followup.send(
+          f"❌ Đã xảy ra lỗi hệ thống: {e}", ephemeral=True
+      )
+    except Exception:
+      pass
+
+
+class DynamicApproveButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"approve_drive:(?P<item_id>[a-zA-Z0-9_-]+)",
+):
+
+  def __init__(self, item_id: str):
+    super().__init__(
+        discord.ui.Button(
+            label="Approve Link",
+            style=discord.ButtonStyle.green,
+            emoji="✅",
+            custom_id=f"approve_drive:{item_id}",
+        )
+    )
+    self.item_id = item_id
+
+  @classmethod
+  async def from_custom_id(
+      cls,
+      interaction: discord.Interaction,
+      item: discord.ui.Button,
+      match: re.Match[str],
+      /,
+  ):
+    return cls(match["item_id"])
+
+  async def callback(self, interaction: discord.Interaction) -> None:
+    await handle_approve_link_interaction(interaction, self.item_id)
+
+
 class PersistentUploadView(discord.ui.View):
 
   def __init__(self, item_id: str | None = None):
     super().__init__(timeout=None)
     self.item_id = item_id
-
-  @discord.ui.button(
-      label="Approve Link",
-      style=discord.ButtonStyle.green,
-      emoji="✅",
-      custom_id="persistent_upload_approve_v6_ultimate",
-  )
-  async def approve_btn(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-
-    try:
-      user = interaction.user
-      user_id = user.id
-      user_str_id = str(user_id)
-      today_str = now_vn().date().isoformat()
-      reset_left = get_resets_after_str()
-      user_data = load_user_emails()
-
-      if user_str_id not in user_data:
-        msg_no_mail = (
-            "⛔ **EMAIL NOT REGISTERED**\n"
-            f"> **👤 Member:** {user.mention}\n"
-            "> **✉️ Email:** `Not registered`\n"
-            f"> **⏳ Action:** Register your Gmail at {MAIL_CHANNEL_MENTION}"
-            " first to approve links"
-        )
-        await interaction.followup.send(msg_no_mail, ephemeral=True)
-        return
-
-      target_email = user_data[user_str_id]
-      is_admin = user_id == ADMIN_DISCORD_ID
-
-      bonus_data = load_json(BONUS_FILE)
-      actual_limit = (
-          999999
-          if is_admin
-          else bonus_data.get(user_str_id, DEFAULT_DAILY_LIMIT)
+    if item_id:
+      self.add_item(DynamicApproveButton(item_id))
+    else:
+      btn = discord.ui.Button(
+          label="Approve Link",
+          style=discord.ButtonStyle.green,
+          emoji="✅",
+          custom_id="persistent_upload_approve_v6_ultimate",
       )
+      btn.callback = self._legacy_callback
+      self.add_item(btn)
 
-      if (
-          user_id not in user_limits
-          or user_limits[user_id]["date"] != today_str
-      ):
-        user_limits[user_id] = {"date": today_str, "count": 0}
-
-      if not is_admin and user_limits[user_id]["count"] >= actual_limit:
-        msg_limit = (
-            "⛔ **DAILY APPROVAL LIMIT REACHED**\n"
-            f"> **👤 Member:** {user.mention}\n"
-            f"> **📧 Email:** `{target_email}`\n"
-            f"> **⏳ Remaining approvals:** `0 - resets after {reset_left}`"
-        )
-        await interaction.followup.send(msg_limit, ephemeral=True)
-        return
-
-      target_item_id = self.item_id
-      map_data = load_json(MESSAGE_MAP_FILE)
-      pending_data = load_json(PENDING_UPLOAD_FILE)
-
-      if not target_item_id and interaction.message:
-        mapped = map_data.get(str(interaction.message.id))
-        if isinstance(mapped, dict):
-          target_item_id = mapped.get("item_id")
-        elif isinstance(mapped, str):
-          target_item_id = mapped
-
-      if not target_item_id and pending_data:
-        keys = list(pending_data.keys())
-        if keys:
-          target_item_id = keys[-1]
-
-      if not target_item_id:
-        await interaction.followup.send(
-            "❌ Không tìm thấy thông tin tệp Drive cho nút bấm này.",
-            ephemeral=True,
-        )
-        return
-
-      already_in_drive = await asyncio.to_thread(
-          email_already_in_drive_permissions, target_item_id, target_email
-      )
-      if already_in_drive or (
-          not is_admin and has_already_received_access(user_id, target_item_id)
-      ):
-        mark_access_granted(user_id, target_item_id)
-        await interaction.followup.send(
-            "*You already have access to this link... 😅*",
-            ephemeral=True,
-        )
-        return
-
-      ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
-          target_item_id, target_email
-      )
-      if not ok:
-        await interaction.followup.send(
-            f"❌ Lỗi hệ thống Drive: `{is_folder_or_err}`", ephemeral=True
-        )
-        return
-
-      if not is_admin:
-        user_limits[user_id]["count"] += 1
-      mark_access_granted(user_id, target_item_id)
-
-      remaining_val = (
-          "∞"
-          if is_admin
-          else max(0, actual_limit - user_limits[user_id]["count"])
-      )
-
-      saved_meta = pending_data.get(target_item_id, {})
-      display_name = saved_meta.get("item_name") or item_name
-      display_link = saved_meta.get("drive_link") or web_link
-
-      approved_reply = (
-          "✅ **DRIVE ACCESS APPROVED**\n"
-          f"> > **👤 Approved by:** {user.mention}\n"
-          f"> > **📂 Item:** [{display_name}]({display_link})\n"
-          f"> > **✉️ Email:** `{target_email}`\n"
-          f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
-          f" {reset_left})`"
-      )
-      await interaction.followup.send(approved_reply, ephemeral=True)
-
-      try:
-        admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-            ADMIN_DISCORD_ID
-        )
-        if admin_user:
-          approved_at_str = now_vn().strftime("%H:%M - %d/%m/%Y")
-          suspect_tag = " 🚨 *(SUSPECT)*" if is_suspect_user(user_id) else ""
-          admin_log_msg = (
-              "📋 **DRIVE ACCESS STATUS**\n"
-              f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
-              f"> > **📂 Item:** [{display_name}]({display_link})\n"
-              f"> > **📧 Registered email:** `{target_email}`\n"
-              f"> > **🕒 Approved at:** `{approved_at_str}`"
-          )
-          await admin_user.send(admin_log_msg)
-      except Exception as e:
-        print(f"[Admin DM Notification Error]: {e}")
-
-    except Exception as e:
-      print(f"[Button Error]: {e}")
-      try:
-        await interaction.followup.send(
-            f"❌ Đã xảy ra lỗi hệ thống: {e}", ephemeral=True
-        )
-      except Exception:
-        pass
+  async def _legacy_callback(self, interaction: discord.Interaction) -> None:
+    await handle_approve_link_interaction(interaction, self.item_id)
 
 
 # ================= SỰ KIỆN KHỞI ĐỘNG =================
 @bot.event
 async def on_ready():
+  bot.add_dynamic_items(DynamicApproveButton)
   bot.add_view(PersistentUploadView())
   bot.add_view(PersistentTicketPanelView())
   bot.add_view(TicketDecisionView(discord.Object(id=0)))
@@ -1307,4 +1352,18 @@ async def on_message(message: discord.Message):
 
 
 keep_alive()
-bot.run(os.environ["DISCORD_TOKEN"].strip())
+token = os.environ["DISCORD_TOKEN"].strip()
+
+while True:
+  try:
+    bot.run(token)
+  except discord.errors.HTTPException as e:
+    if e.status == 429:
+      print("⚠️ Dính 429 Too Many Requests, tạm nghỉ 15 phút rồi tự kết nối lại...")
+      time.sleep(900)
+    else:
+      print(f"⚠️ Lỗi HTTP {e.status}, thử lại sau 60s...")
+      time.sleep(60)
+  except Exception as e:
+    print(f"⚠️ Lỗi kết nối: {e}, thử lại sau 60s...")
+    time.sleep(60)
