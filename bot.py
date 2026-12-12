@@ -59,6 +59,7 @@ TICKET_FILE = "ticket_config.json"
 TICKET_QR_FILE = "ticket_qr.png"
 GRANTED_LOG_FILE = "granted_drive_history.json"
 WELCOME_LOG_FILE = "welcome_stage_log.json"
+BUYER_COUNTER_FILE = "buyer_counter_state.json"
 
 ADMIN_DISCORD_ID = 1147472701410263041
 SUPPLIER_ROLE_NAME = "Supplier"
@@ -129,6 +130,15 @@ def save_json(filename: str, data: dict) -> None:
 
 def now_vn() -> datetime.datetime:
   return datetime.datetime.now(TZ_VN)
+
+
+def format_ordinal(n: int) -> str:
+  num = max(1, int(n))
+  if 11 <= (num % 100) <= 13:
+    suffix = "th"
+  else:
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(num % 10, "th")
+  return f"{num}{suffix}"
 
 
 def get_resets_after_str() -> str:
@@ -259,6 +269,16 @@ async def _get_guild_text_channel(
   return channel if isinstance(channel, discord.TextChannel) else None
 
 
+def _get_next_buyer_ordinal_and_date() -> tuple[str, str]:
+  state = load_json(BUYER_COUNTER_FILE)
+  current_count = int(state.get("count", 0) or 0)
+  next_number = current_count + 1
+  state["count"] = next_number
+  save_json(BUYER_COUNTER_FILE, state)
+  date_str = now_vn().strftime("%d/%m/%Y")
+  return format_ordinal(next_number), date_str
+
+
 async def _send_stage_welcome(member: discord.Member, stage: str) -> None:
   if stage == "buyer":
     channel = await _get_guild_text_channel(
@@ -266,7 +286,8 @@ async def _send_stage_welcome(member: discord.Member, stage: str) -> None:
     )
     if not channel:
       return
-    text = f"**🎉  Welcome to the 7th Buyer (06/12/2026)** {member.mention}"
+    ordinal_str, date_str = _get_next_buyer_ordinal_and_date()
+    text = f"**🎉  Welcome to the {ordinal_str} Buyer ({date_str})** {member.mention}"
   else:
     channel = await _get_guild_text_channel(
         member.guild, PREMIUM_WELCOME_CHANNEL_ID
@@ -327,14 +348,17 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 
 
 # ================= KHÔI PHỤC DỮ LIỆU TỪ LỊCH SỬ DISCORD =================
-async def recover_data_from_discord_history() -> tuple[int, int]:
+async def recover_data_from_discord_history() -> tuple[int, int, int]:
   recovered_emails = 0
   recovered_uploads = 0
+  recovered_buyers = 0
 
   user_data = load_user_emails()
   map_data = load_json(MESSAGE_MAP_FILE)
   pending_data = load_json(PENDING_UPLOAD_FILE)
   bonus_data = load_json(BONUS_FILE)
+  welcome_log = load_json(WELCOME_LOG_FILE)
+  buyer_state = load_json(BUYER_COUNTER_FILE)
 
   email_channel = bot.get_channel(SHOW_EMAIL_CHANNEL_ID)
   if email_channel is None:
@@ -367,17 +391,31 @@ async def recover_data_from_discord_history() -> tuple[int, int]:
     except Exception as e:
       print(f"[Recover Email History Error]: {e}")
 
-  item_md_pattern = re.compile(
-      r"\*\*📂 Item:\*\*\s*\[([^\]]+)\]\((https?://[^\)]+)\)"
+  buyer_welcome_pattern = re.compile(
+      r"Welcome to the\s+\d+(?:st|nd|rd|th)\s+Buyer", re.IGNORECASE
   )
-  change_pattern = re.compile(
-      r"EMAIL UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*📧 Current:\*\*\s*`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
-  )
-  limit_pattern = re.compile(
-      r"APPROVAL LIMIT UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*🔢 New limit:\*\*\s*`(\d+)`"
-  )
+  scanned_buyer_msgs = 0
 
   for guild in bot.guilds:
+    buyer_ch = await _get_guild_text_channel(guild, BUYER_WELCOME_CHANNEL_ID)
+    if buyer_ch:
+      perms = buyer_ch.permissions_for(guild.me)
+      if perms.read_message_history and perms.view_channel:
+        try:
+          async for msg in buyer_ch.history(limit=500, oldest_first=True):
+            text = msg.content or ""
+            if msg.author.bot and buyer_welcome_pattern.search(text):
+              scanned_buyer_msgs += 1
+              for m_uid in re.findall(r"<@!?(\d+)>", text):
+                stages = welcome_log.get(m_uid, [])
+                if not isinstance(stages, list):
+                  stages = []
+                if "buyer" not in stages:
+                  stages.append("buyer")
+                  welcome_log[m_uid] = stages
+        except Exception as e:
+          print(f"[Recover Buyer Welcome Error]: {e}")
+
     for channel in guild.text_channels:
       perms = channel.permissions_for(guild.me)
       if not perms.read_message_history or not perms.view_channel:
@@ -415,16 +453,23 @@ async def recover_data_from_discord_history() -> tuple[int, int]:
       except Exception as e:
         print(f"[Recover Channel {channel.name} Error]: {e}")
 
+  prev_buyer_count = int(buyer_state.get("count", 0) or 0)
+  final_buyer_count = max(prev_buyer_count, scanned_buyer_msgs)
+  recovered_buyers = final_buyer_count
+  buyer_state["count"] = final_buyer_count
+
   save_user_emails(user_data)
   save_json(MESSAGE_MAP_FILE, map_data)
   save_json(PENDING_UPLOAD_FILE, pending_data)
   save_json(BONUS_FILE, bonus_data)
+  save_json(WELCOME_LOG_FILE, welcome_log)
+  save_json(BUYER_COUNTER_FILE, buyer_state)
 
   print(
       f"♻️ Đã đồng bộ từ lịch sử Discord: {len(user_data)} email,"
-      f" {len(map_data)} khung upload."
+      f" {len(map_data)} khung upload, {final_buyer_count} buyer."
   )
-  return recovered_emails, recovered_uploads
+  return recovered_emails, recovered_uploads, recovered_buyers
 
 
 # ================= GOOGLE DRIVE API =================
@@ -1012,6 +1057,10 @@ class PersistentUploadView(discord.ui.View):
 # ================= SỰ KIỆN KHỞI ĐỘNG & LỆNH !RESET =================
 @bot.event
 async def on_ready():
+  global bot_ever_ready
+  bot_ever_ready = True
+  if "touch_gateway_activity" in globals():
+    touch_gateway_activity()
   await recover_data_from_discord_history()
   bot.add_dynamic_items(DynamicApproveButton)
   bot.add_view(PersistentUploadView())
@@ -1023,15 +1072,21 @@ async def on_ready():
 
 @bot.command(name="reset")
 async def reset_cmd(ctx: commands.Context):
+  if "touch_gateway_activity" in globals():
+    touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
-  await ctx.send("⏳ Đang khôi phục lại email và khung upload từ lịch sử...")
-  await recover_data_from_discord_history()
+  await ctx.send(
+      "⏳ Đang khôi phục lại email, khung upload và thứ tự Buyer từ lịch sử..."
+  )
+  _, _, buyer_total = await recover_data_from_discord_history()
   user_data = load_user_emails()
   map_data = load_json(MESSAGE_MAP_FILE)
+  next_ordinal = format_ordinal(buyer_total + 1)
   await ctx.send(
-      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email và **{len(map_data)}**"
-      " khung upload đã được lưu."
+      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email, **{len(map_data)}**"
+      f" khung upload và **{buyer_total}** Buyer đã ghi nhận (Buyer tiếp theo:"
+      f" **{next_ordinal}**)."
   )
   
 
