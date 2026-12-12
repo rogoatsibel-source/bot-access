@@ -1,1043 +1,52 @@
-import asyncio
-import datetime
-import io
-import json
-import os
-import re
-from threading import Thread
-import time
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-import discord
-from discord.ext import commands
-from flask import Flask
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-
-# ================= KEEP ALIVE WEB SERVER =================
-app = Flask("")
+# ================= WATCHDOG CHỐNG TREO / MẤT KẾT NỐI GATEWAY =================
+last_gateway_activity = time.time()
+bot_ever_ready = False
+WATCHDOG_TIMEOUT_SECONDS = 180
 
 
-@app.route("/")
-def home():
-  return "Bot is alive!"
+def touch_gateway_activity() -> None:
+  global last_gateway_activity
+  last_gateway_activity = time.time()
 
 
-def run_web():
-  port = int(os.environ.get("PORT", 8080))
-  app.run(host="0.0.0.0", port=port)
+def _gateway_watchdog_loop() -> None:
+  while True:
+    time.sleep(30)
+    if not bot_ever_ready:
+      continue
+    idle_time = time.time() - last_gateway_activity
+    if bot.is_closed() or idle_time > WATCHDOG_TIMEOUT_SECONDS:
+      print(
+          "⚠️ [Watchdog] Phát hiện bot mất kết nối / treo quá"
+          f" {int(idle_time)}s (closed={bot.is_closed()}), tự khởi động lại"
+          " tiến trình..."
+      )
+      os._exit(1)
 
 
-def keep_alive():
-  t = Thread(target=run_web)
-  t.daemon = True
-  t.start()
-
-
-# ================= CẤU HÌNH CHUNG =================
-try:
-  TZ_VN = ZoneInfo("Asia/Ho_Chi_Minh")
-except ZoneInfoNotFoundError:
-  TZ_VN = datetime.timezone(datetime.timedelta(hours=7))
-
-intents = discord.Intents.default()
-intents.message_content = True
-intents.reactions = True
-intents.members = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-
-SCOPES = ["https://www.googleapis.com/auth/drive"]
-SERVICE_ACCOUNT_FILE = "credentials.json"
-USER_DATA_FILE = "user_emails.json"
-BONUS_FILE = "user_bonus.json"
-PENDING_TEASER_FILE = "pending_teaser.json"
-MESSAGE_MAP_FILE = "message_drive_map.json"
-PENDING_UPLOAD_FILE = "pending_upload.json"
-SUSPECT_FILE = "suspect_users.json"
-TICKET_FILE = "ticket_config.json"
-TICKET_QR_FILE = "ticket_qr.png"
-GRANTED_LOG_FILE = "granted_drive_history.json"
-WELCOME_LOG_FILE = "welcome_stage_log.json"
-
-ADMIN_DISCORD_ID = 1147472701410263041
-SUPPLIER_ROLE_NAME = "Supplier"
-BUYER_ROLE_NAME = "Buyer"
-PREMIUM_ROLE_NAME = "Premium"
-BUYER_WELCOME_CHANNEL_ID = 1578623906493759689
-PREMIUM_WELCOME_CHANNEL_ID = 1578977253839081613
-SHOW_EMAIL_CHANNEL_ID = 1578980935901126726
-MAIL_CHANNEL_MENTION = f"<#{SHOW_EMAIL_CHANNEL_ID}>"
-DEFAULT_DAILY_LIMIT = 2
-
-user_limits: dict[int, dict] = {}
-draft_ticket_notes: dict[int, dict] = {}
-staged_uploads: dict[int, dict] = {}
-
-PUBLIC_TICKET_PANEL_TEXT = (
-    "🎟️ **PREMIUM TICKET**\n"
-    "> Want to upgrade to **Premium** access? Follow the instructions below to"
-    " open your ticket and complete your request.\n\n"
-    "📌 **How to buy Premium:**\n"
-    "1. Prepare your Discord ID and registered Gmail.\n"
-    "2. Contact the admin / open a ticket with your payment proof.\n"
-    "3. Wait for role & quota upgrade confirmation."
-)
-
-DEFAULT_DM_TICKET_NOTE = (
-    "💎 **PREMIUM ACCESS GUIDE & PAYMENT**\n"
-    "> Admin chưa cập nhật nội dung `!ticketnote`. Vui lòng liên hệ"
-    f" <@{ADMIN_DISCORD_ID}> để được hỗ trợ."
-)
-
-RATING_PROMPT_TEXT = (
-    "⭐ **PREMIUM EXPERIENCE RATING**\n"
-    "> How would you rate your **Premium** experience?\n"
-    "> Choose a score from **1 to 10** below:"
-)
-
-SCORE_ICONS: dict[int, str] = {
-    1: "🤬",
-    2: "😡",
-    3: "😠",
-    4: "😒",
-    5: "😐",
-    6: "🙂",
-    7: "😌",
-    8: "🤩",
-    9: "😍",
-    10: "🥰",
-}
-
-
-# ================= TIỆN ÍCH JSON & THỜI GIAN =================
-def load_json(filename: str) -> dict:
-  if os.path.exists(filename):
-    with open(filename, "r", encoding="utf-8") as f:
-      try:
-        data = json.load(f)
-        return data if isinstance(data, dict) else {}
-      except Exception:
-        return {}
-  return {}
-
-
-def save_json(filename: str, data: dict) -> None:
-  with open(filename, "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=4)
-
-
-def now_vn() -> datetime.datetime:
-  return datetime.datetime.now(TZ_VN)
-
-
-def get_resets_after_str() -> str:
-  current = now_vn()
-  next_midnight = (current + datetime.timedelta(days=1)).replace(
-      hour=0, minute=0, second=0, microsecond=0
-  )
-  total_minutes = max(0, int((next_midnight - current).total_seconds() // 60))
-  hours, minutes = divmod(total_minutes, 60)
-  return f"{hours:02d}:{minutes:02d}"
-
-
-def load_user_emails() -> dict:
-  return load_json(USER_DATA_FILE)
-
-
-def save_user_emails(data: dict) -> None:
-  save_json(USER_DATA_FILE, data)
-
-
-def is_suspect_user(user_id: int) -> bool:
-  suspect_data = load_json(SUSPECT_FILE)
-  return bool(suspect_data.get(str(user_id), False))
-
-
-def is_admin_user(
-    user: discord.abc.User, guild: discord.Guild | None = None
-) -> bool:
-  if user.id == ADMIN_DISCORD_ID:
-    return True
-  if guild and isinstance(user, discord.Member):
-    return user.guild_permissions.administrator
-  return False
-
-
-def can_upload_drive(
-    user: discord.abc.User, guild: discord.Guild | None = None
-) -> bool:
-  if is_admin_user(user, guild):
-    return True
-  if guild and isinstance(user, discord.Member):
-    return any(
-        r.name.strip().lower() == SUPPLIER_ROLE_NAME.lower() for r in user.roles
-    )
-  for g in bot.guilds:
-    member = g.get_member(user.id)
-    if member and any(
-        r.name.strip().lower() == SUPPLIER_ROLE_NAME.lower()
-        for r in member.roles
-    ):
-      return True
-  return False
-
-
-def load_ticket_config() -> dict:
-  data = load_json(TICKET_FILE)
-  return {
-      "note": data.get("note", DEFAULT_DM_TICKET_NOTE),
-      "qr_path": data.get("qr_path"),
-  }
-
-
-def save_ticket_config(text: str, qr_path: str | None) -> None:
-  save_json(TICKET_FILE, {"note": text, "qr_path": qr_path})
-
-
-def build_ticket_embed_with_qr(
-    note_text: str,
-    qr_path: str | None = None,
-    qr_bytes: bytes | None = None,
-) -> tuple[discord.Embed, discord.File | None]:
-  embed = discord.Embed(
-      description=note_text,
-      color=discord.Color.blue(),
-  )
-  filename = "payment_qr.png"
-  if qr_bytes:
-    embed.set_image(url=f"attachment://{filename}")
-    return embed, discord.File(io.BytesIO(qr_bytes), filename=filename)
-  if qr_path and os.path.exists(qr_path):
-    embed.set_image(url=f"attachment://{filename}")
-    return embed, discord.File(qr_path, filename=filename)
-  return embed, None
-
-
-def has_already_received_access(user_id: int, item_id: str) -> bool:
-  history = load_json(GRANTED_LOG_FILE)
-  user_items = history.get(str(user_id), [])
-  return item_id in user_items
-
-
-def mark_access_granted(user_id: int, item_id: str) -> None:
-  history = load_json(GRANTED_LOG_FILE)
-  user_items = history.get(str(user_id), [])
-  if item_id not in user_items:
-    user_items.append(item_id)
-  history[str(user_id)] = user_items
-  save_json(GRANTED_LOG_FILE, history)
-
-
-def extract_drive_id(url_or_id: str) -> str | None:
-  if not url_or_id:
-    return None
-  pattern = r"drive\.google\.com/(?:file/d/|drive/folders/|folderview\?id=|open\?id=)([a-zA-Z0-9_-]+)"
-  match = re.search(pattern, url_or_id.strip())
-  if match:
-    return match.group(1)
-  if re.fullmatch(r"[a-zA-Z0-9_-]{15,}", url_or_id.strip()):
-    return url_or_id.strip()
-  return None
-
-
-# ================= WELCOME THEO THỨ TỰ BUYER -> PREMIUM =================
-def _has_role_case_insensitive(member: discord.Member, role_name: str) -> bool:
-  target = role_name.strip().lower()
-  return any(r.name.strip().lower() == target for r in member.roles)
-
-
-async def _get_guild_text_channel(
-    guild: discord.Guild, channel_id: int
-) -> discord.TextChannel | None:
-  channel = guild.get_channel(channel_id)
-  if channel is None:
-    try:
-      channel = await guild.fetch_channel(channel_id)
-    except Exception:
-      channel = None
-  return channel if isinstance(channel, discord.TextChannel) else None
-
-
-async def _send_stage_welcome(member: discord.Member, stage: str) -> None:
-  if stage == "buyer":
-    channel = await _get_guild_text_channel(
-        member.guild, BUYER_WELCOME_CHANNEL_ID
-    )
-    if not channel:
-      return
-    text = f"**🎉  Welcome to the 7th Buyer (06/12/2026)** {member.mention}"
-  else:
-    channel = await _get_guild_text_channel(
-        member.guild, PREMIUM_WELCOME_CHANNEL_ID
-    )
-    if not channel:
-      return
-    text = (
-        f"👑 **WELCOME TO OUR PREMIUM** {member.mention}\n"
-        "> **📜 Read Rules:** <#1578980678538764368>\n"
-        "> **✉️ Show Mail & TikTok:** <#1578980935901126726>"
-        " <#1578980980323254314>\n"
-        "> **🎬 Show Edit:** <#1578981301913002004>\n"
-        "> **⚠️ Notice:** You **will not be allowed to use Premium** until all"
-        " steps above are completed."
-    )
-
-  await channel.send(
-      text,
-      allowed_mentions=discord.AllowedMentions(users=True),
-  )
-
-
-async def sync_member_welcome_progression(member: discord.Member) -> None:
-  if member.bot:
-    return
-
-  has_buyer = _has_role_case_insensitive(member, BUYER_ROLE_NAME)
-  has_premium = _has_role_case_insensitive(member, PREMIUM_ROLE_NAME)
-  if not has_buyer and not has_premium:
-    return
-
-  welcome_log = load_json(WELCOME_LOG_FILE)
-  uid_str = str(member.id)
-  sent_stages = welcome_log.get(uid_str, [])
-  if not isinstance(sent_stages, list):
-    sent_stages = []
-
-  changed = False
-  if (has_buyer or has_premium) and "buyer" not in sent_stages:
-    await _send_stage_welcome(member, "buyer")
-    sent_stages.append("buyer")
-    changed = True
-
-  if has_premium and "premium" not in sent_stages:
-    await _send_stage_welcome(member, "premium")
-    sent_stages.append("premium")
-    changed = True
-
-  if changed:
-    welcome_log[uid_str] = sent_stages
-    save_json(WELCOME_LOG_FILE, welcome_log)
+_watchdog_thread = Thread(target=_gateway_watchdog_loop, daemon=True)
+_watchdog_thread.start()
 
 
 @bot.event
-async def on_member_update(before: discord.Member, after: discord.Member):
-  if before.roles != after.roles:
-    await sync_member_welcome_progression(after)
+async def on_connect():
+  touch_gateway_activity()
 
 
-# ================= KHÔI PHỤC DỮ LIỆU TỪ LỊCH SỬ DISCORD =================
-async def recover_data_from_discord_history() -> tuple[int, int]:
-  recovered_emails = 0
-  recovered_uploads = 0
-
-  user_data = load_user_emails()
-  map_data = load_json(MESSAGE_MAP_FILE)
-  pending_data = load_json(PENDING_UPLOAD_FILE)
-  bonus_data = load_json(BONUS_FILE)
-
-  email_channel = bot.get_channel(SHOW_EMAIL_CHANNEL_ID)
-  if email_channel is None:
-    try:
-      email_channel = await bot.fetch_channel(SHOW_EMAIL_CHANNEL_ID)
-    except Exception:
-      email_channel = None
-
-  if isinstance(email_channel, discord.TextChannel):
-    email_regex = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
-    bot_reg_pattern = re.compile(
-        r"EMAIL REGISTERED[\s\S]*?<@!?(\d+)>[\s\S]*?`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
-    )
-    try:
-      async for msg in email_channel.history(limit=1000, oldest_first=True):
-        if msg.author.bot:
-          m = bot_reg_pattern.search(msg.content or "")
-          if m:
-            uid, mail = m.group(1), m.group(2).strip()
-            if user_data.get(uid) != mail:
-              user_data[uid] = mail
-              recovered_emails += 1
-        else:
-          raw = (msg.content or "").strip()
-          if re.match(email_regex, raw):
-            uid = str(msg.author.id)
-            if uid not in user_data:
-              user_data[uid] = raw
-              recovered_emails += 1
-    except Exception as e:
-      print(f"[Recover Email History Error]: {e}")
-
-  item_md_pattern = re.compile(
-      r"\*\*📂 Item:\*\*\s*\[([^\]]+)\]\((https?://[^\)]+)\)"
-  )
-  change_pattern = re.compile(
-      r"EMAIL UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*📧 Current:\*\*\s*`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
-  )
-  limit_pattern = re.compile(
-      r"APPROVAL LIMIT UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*🔢 New limit:\*\*\s*`(\d+)`"
-  )
-
-  for guild in bot.guilds:
-    for channel in guild.text_channels:
-      perms = channel.permissions_for(guild.me)
-      if not perms.read_message_history or not perms.view_channel:
-        continue
-      try:
-        async for msg in channel.history(limit=300, oldest_first=True):
-          text = msg.content or ""
-          if msg.author.bot and "DRIVE ACCESS REQUEST" in text:
-            m_item = item_md_pattern.search(text)
-            if m_item:
-              item_name = m_item.group(1).strip()
-              drive_link = m_item.group(2).strip()
-              item_id = extract_drive_id(drive_link)
-              if item_id:
-                msg_id_str = str(msg.id)
-                if msg_id_str not in map_data or item_id not in pending_data:
-                  recovered_uploads += 1
-                map_data[msg_id_str] = {
-                    "item_id": item_id,
-                    "item_name": item_name,
-                    "drive_link": drive_link,
-                }
-                pending_data[item_id] = {
-                    "item_name": item_name,
-                    "drive_link": drive_link,
-                }
-          elif msg.author.bot and "EMAIL UPDATED" in text:
-            m_chg = change_pattern.search(text)
-            if m_chg:
-              user_data[m_chg.group(1)] = m_chg.group(2).strip()
-          elif msg.author.bot and "APPROVAL LIMIT UPDATED" in text:
-            m_lim = limit_pattern.search(text)
-            if m_lim:
-              bonus_data[m_lim.group(1)] = int(m_lim.group(2))
-      except Exception as e:
-        print(f"[Recover Channel {channel.name} Error]: {e}")
-
-  save_user_emails(user_data)
-  save_json(MESSAGE_MAP_FILE, map_data)
-  save_json(PENDING_UPLOAD_FILE, pending_data)
-  save_json(BONUS_FILE, bonus_data)
-
-  print(
-      f"♻️ Đã đồng bộ từ lịch sử Discord: {len(user_data)} email,"
-      f" {len(map_data)} khung upload."
-  )
-  return recovered_emails, recovered_uploads
-
-
-# ================= GOOGLE DRIVE API =================
-def email_already_in_drive_permissions(
-    item_id: str, email_to_check: str
-) -> bool:
-  try:
-    creds = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES
-    )
-    service = build("drive", "v3", credentials=creds)
-    target_norm = email_to_check.strip().lower()
-    page_token = None
-
-    while True:
-      res = (
-          service.permissions()
-          .list(
-              fileId=item_id,
-              fields="nextPageToken, permissions(emailAddress, role)",
-              pageSize=100,
-              pageToken=page_token,
-              supportsAllDrives=True,
-          )
-          .execute()
-      )
-      for perm in res.get("permissions", []):
-        perm_email = (perm.get("emailAddress") or "").strip().lower()
-        if perm_email and perm_email == target_norm:
-          return True
-      page_token = res.get("nextPageToken")
-      if not page_token:
-        break
-    return False
-  except Exception as e:
-    print(f"[Drive Permission Check Error]: {e}")
-    return False
-
-
-def get_drive_metadata_and_share(item_id: str, email_to_share: str):
-  try:
-    creds = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES
-    )
-    service = build("drive", "v3", credentials=creds)
-
-    try:
-      meta = (
-          service.files()
-          .get(
-              fileId=item_id,
-              fields="name, mimeType, webViewLink",
-              supportsAllDrives=True,
-          )
-          .execute()
-      )
-      item_name = meta.get("name", "Drive Item")
-      is_folder = meta.get("mimeType") == "application/vnd.google-apps.folder"
-      web_link = meta.get(
-          "webViewLink", f"https://drive.google.com/open?id={item_id}"
-      )
-    except Exception as e:
-      print(f"[Drive Metadata Error]: {e}")
-      return False, None, None, "Không tìm thấy tệp hoặc thư mục trên Drive!"
-
-    permission_body = {
-        "type": "user",
-        "role": "reader",
-        "emailAddress": email_to_share,
-    }
-    service.permissions().create(
-        fileId=item_id,
-        body=permission_body,
-        sendNotificationEmail=False,
-        supportsAllDrives=True,
-    ).execute()
-
-    return True, item_name, web_link, is_folder
-  except Exception as e:
-    print(f"[Google Drive Permission Error]: {e}")
-    return False, None, None, str(e)
-
-
-def fetch_drive_name_and_link(
-    item_id: str, fallback_link: str
-) -> tuple[str, str]:
-  try:
-    creds = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES
-    )
-    service = build("drive", "v3", credentials=creds)
-    meta = (
-        service.files()
-        .get(
-            fileId=item_id,
-            fields="name, webViewLink",
-            supportsAllDrives=True,
-        )
-        .execute()
-    )
-    name = meta.get("name") or item_id
-    link = meta.get("webViewLink") or fallback_link
-    return name, link
-  except Exception:
-    return item_id, fallback_link
-
-
-# ================= DỰNG NỘI DUNG KHUNG DUYỆT LINK =================
-def build_drive_request_message(data: dict) -> str:
-  uploader_mention = f"<@{data['uploader_id']}>"
-  item_name = data["item_name"]
-  drive_link = data["drive_link"]
-  size_str = data["size_str"]
-
-  if data["is_folder"]:
-    files_str = data["files_str"]
-    return (
-        "✅ **DRIVE ACCESS REQUEST**\n"
-        f"> > **👤 Upload by:** {uploader_mention}\n"
-        f"> > **📂 Item:** [{item_name}]({drive_link})\n"
-        f"> > **📄 File:** `{files_str}`\n"
-        f"> > **⚖️ Size:** `{size_str}`\n"
-        "-# Select the button below to approve the link"
-    )
-
-  duration_str = data["duration_str"]
-  return (
-      "✅ **DRIVE ACCESS REQUEST**\n"
-      f"> > **👤 Upload by:** {uploader_mention}\n"
-      f"> > **📂 Item:** [{item_name}]({drive_link})\n"
-      f"> > **⏳ Duration:** `{duration_str}`\n"
-      f"> > **⚖️ Size:** `{size_str}`\n"
-      "-# Select the button below to approve the link"
-  )
-
-
-# ================= VIEW & NÚT TICKET PREMIUM =================
-class FinalBillConfirmView(discord.ui.View):
-
-  def __init__(
-      self,
-      buyer: discord.abc.User,
-      bill_bytes: bytes,
-      bill_filename: str,
-  ):
-    super().__init__(timeout=180)
-    self.buyer = buyer
-    self.bill_bytes = bill_bytes
-    self.bill_filename = bill_filename
-
-  @discord.ui.button(
-      label="Xác nhận gửi admin",
-      style=discord.ButtonStyle.success,
-      emoji="✅",
-  )
-  async def final_send_btn(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    if interaction.user.id != self.buyer.id:
-      return
-
-    for child in self.children:
-      child.disabled = True
-    await interaction.response.defer()
-    try:
-      await interaction.message.edit(view=self)
-    except Exception:
-      pass
-
-    try:
-      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-          ADMIN_DISCORD_ID
-      )
-      if admin_user:
-        bill_file = discord.File(
-            io.BytesIO(self.bill_bytes), filename=self.bill_filename
-        )
-        await admin_user.send(
-            content=f"💳 Người mua: {interaction.user.mention}",
-            file=bill_file,
-        )
-      await interaction.followup.send("✅ Đã chuyển bill cho Admin.")
-    except Exception as e:
-      print(f"[Ticket Admin DM Error]: {e}")
-      await interaction.followup.send("❌ Gửi bill cho Admin thất bại.")
-
-  @discord.ui.button(
-      label="Hủy",
-      style=discord.ButtonStyle.danger,
-      emoji="❌",
-  )
-  async def final_cancel_btn(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    if interaction.user.id != self.buyer.id:
-      return
-
-    for child in self.children:
-      child.disabled = True
-    await interaction.response.defer()
-    try:
-      await interaction.message.edit(view=self)
-    except Exception:
-      pass
-
-    await interaction.followup.send("❌ Đã hủy.")
-
-
-class TicketDecisionView(discord.ui.View):
-
-  def __init__(self, buyer: discord.abc.User):
-    super().__init__(timeout=None)
-    self.buyer = buyer
-
-  @discord.ui.button(
-      label="Xác nhận mua Premium",
-      style=discord.ButtonStyle.success,
-      emoji="✅",
-      custom_id="ticket_confirm_buy_premium_v3",
-  )
-  async def confirm_buy(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    for child in self.children:
-      child.disabled = True
-    await interaction.response.defer()
-    try:
-      await interaction.message.edit(view=self)
-    except Exception:
-      pass
-
-    await interaction.followup.send("📸 **Vui lòng gửi bill chuyển khoản cho bot**")
-
-    def check_bill_image(m: discord.Message) -> bool:
-      if (
-          m.author.id != interaction.user.id
-          or m.channel.id != interaction.channel.id
-      ):
-        return False
-      return any(
-          att.filename.lower().endswith(
-              (".png", ".jpg", ".jpeg", ".webp", ".gif")
-          )
-          or (att.content_type and att.content_type.startswith("image/"))
-          for att in m.attachments
-      )
-
-    try:
-      bill_msg = await bot.wait_for(
-          "message", timeout=180.0, check=check_bill_image
-      )
-      bill_att = next(
-          att
-          for att in bill_msg.attachments
-          if att.filename.lower().endswith(
-              (".png", ".jpg", ".jpeg", ".webp", ".gif")
-          )
-          or (att.content_type and att.content_type.startswith("image/"))
-      )
-      bill_bytes = await bill_att.read()
-      bill_filename = bill_att.filename or "bill.png"
-
-      preview_file = discord.File(
-          io.BytesIO(bill_bytes), filename=bill_filename
-      )
-      await interaction.followup.send(
-          content="🔎 Xác nhận gửi bill này cho Admin?",
-          file=preview_file,
-          view=FinalBillConfirmView(
-              interaction.user, bill_bytes, bill_filename
-          ),
-      )
-    except asyncio.TimeoutError:
-      await interaction.followup.send("⌛ Hết thời gian gửi bill.")
-    except Exception as e:
-      print(f"[Ticket Bill Wait Error]: {e}")
-
-  @discord.ui.button(
-      label="Không mua",
-      style=discord.ButtonStyle.danger,
-      emoji="❌",
-      custom_id="ticket_cancel_buy_premium_v3",
-  )
-  async def cancel_buy(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    for child in self.children:
-      child.disabled = True
-    await interaction.response.defer()
-    try:
-      await interaction.message.edit(view=self)
-    except Exception:
-      pass
-
-    await interaction.followup.send("❌ Đã hủy mua Premium.")
-
-
-class PersistentTicketPanelView(discord.ui.View):
-
-  def __init__(self):
-    super().__init__(timeout=None)
-
-  @discord.ui.button(
-      label="Buy Premium",
-      style=discord.ButtonStyle.primary,
-      emoji="💵",
-      custom_id="persistent_buy_premium_ticket_v3",
-  )
-  async def buy_premium_btn(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    await interaction.response.send_message(
-        "*Vui lòng kiểm tra tin nhắn riêng với BOT để nhận hướng dẫn mua"
-        " Premium!*",
-        ephemeral=True,
-    )
-    cfg = load_ticket_config()
-    embed, qr_file = build_ticket_embed_with_qr(
-        cfg["note"], qr_path=cfg.get("qr_path")
-    )
-    try:
-      if qr_file:
-        await interaction.user.send(
-            embed=embed, file=qr_file, view=TicketDecisionView(interaction.user)
-        )
-      else:
-        await interaction.user.send(
-            embed=embed, view=TicketDecisionView(interaction.user)
-        )
-    except discord.Forbidden:
-      await interaction.followup.send(
-          "⚠️ Không thể gửi tin nhắn riêng cho bạn. Vui lòng bật **Direct"
-          " Messages** từ thành viên server.",
-          ephemeral=True,
-      )
-
-
-# ================= VIEW ĐÁNH GIÁ PREMIUM (1-5 ĐỎ, 6-10 XANH LÁ) =================
-class PremiumRatingView(discord.ui.View):
-
-  def __init__(self):
-    super().__init__(timeout=None)
-    for score in range(1, 6):
-      self.add_item(self._make_score_button(score, row=0))
-    for score in range(6, 11):
-      self.add_item(self._make_score_button(score, row=1))
-
-  def _make_score_button(self, score: int, row: int) -> discord.ui.Button:
-    style = (
-        discord.ButtonStyle.danger
-        if score <= 5
-        else discord.ButtonStyle.success
-    )
-
-    btn = discord.ui.Button(
-        label=str(score),
-        style=style,
-        row=row,
-        custom_id=f"premium_rating_score_{score}_v1",
-    )
-
-    async def on_click(interaction: discord.Interaction):
-      icon = SCORE_ICONS[score]
-      suffix = ""
-      if score == 1:
-        suffix = ", địt mẹ mày!"
-      elif score == 10:
-        suffix = ", yêu em zai"
-
-      msg = (
-          f"{icon} {interaction.user.mention} đã đánh giá Premium này **{score}"
-          f" điểm**{suffix}"
-      )
-      await interaction.response.send_message(
-          msg,
-          allowed_mentions=discord.AllowedMentions(users=True),
-      )
-
-    btn.callback = on_click
-    return btn
-
-
-# ================= XỬ LÝ DUYỆT LINK =================
-async def handle_approve_link_interaction(
-    interaction: discord.Interaction, explicit_item_id: str | None = None
-) -> None:
-  await interaction.response.defer(ephemeral=True, thinking=True)
-
-  try:
-    user = interaction.user
-    user_id = user.id
-    user_str_id = str(user_id)
-    today_str = now_vn().date().isoformat()
-    reset_left = get_resets_after_str()
-    user_data = load_user_emails()
-
-    if user_str_id not in user_data:
-      msg_no_mail = (
-          "⛔ **EMAIL NOT REGISTERED**\n"
-          f"> **👤 Member:** {user.mention}\n"
-          "> **✉️ Email:** `Not registered`\n"
-          f"> **⏳ Action:** Register your Gmail at {MAIL_CHANNEL_MENTION}"
-          " first to approve links"
-      )
-      await interaction.followup.send(msg_no_mail, ephemeral=True)
-      return
-
-    target_email = user_data[user_str_id]
-    is_admin = user_id == ADMIN_DISCORD_ID
-
-    bonus_data = load_json(BONUS_FILE)
-    actual_limit = (
-        999999
-        if is_admin
-        else bonus_data.get(user_str_id, DEFAULT_DAILY_LIMIT)
-    )
-
-    if (
-        user_id not in user_limits
-        or user_limits[user_id]["date"] != today_str
-    ):
-      user_limits[user_id] = {"date": today_str, "count": 0}
-
-    if not is_admin and user_limits[user_id]["count"] >= actual_limit:
-      msg_limit = (
-          "⛔ **DAILY APPROVAL LIMIT REACHED**\n"
-          f"> **👤 Member:** {user.mention}\n"
-          f"> **📧 Email:** `{target_email}`\n"
-          f"> **⏳ Remaining approvals:** `0 - resets after {reset_left}`"
-      )
-      await interaction.followup.send(msg_limit, ephemeral=True)
-      return
-
-    target_item_id = explicit_item_id
-    map_data = load_json(MESSAGE_MAP_FILE)
-    pending_data = load_json(PENDING_UPLOAD_FILE)
-
-    if not target_item_id and interaction.message:
-      mapped = map_data.get(str(interaction.message.id))
-      if isinstance(mapped, dict):
-        target_item_id = mapped.get("item_id")
-      elif isinstance(mapped, str):
-        target_item_id = mapped
-
-    if not target_item_id and interaction.message and interaction.message.content:
-      target_item_id = extract_drive_id(interaction.message.content)
-
-    if not target_item_id and pending_data:
-      keys = list(pending_data.keys())
-      if keys:
-        target_item_id = keys[-1]
-
-    if not target_item_id:
-      await interaction.followup.send(
-          "❌ Không tìm thấy thông tin tệp Drive cho nút bấm này.",
-          ephemeral=True,
-      )
-      return
-
-    already_in_drive = await asyncio.to_thread(
-        email_already_in_drive_permissions, target_item_id, target_email
-    )
-    if already_in_drive or (
-        not is_admin and has_already_received_access(user_id, target_item_id)
-    ):
-      mark_access_granted(user_id, target_item_id)
-      await interaction.followup.send(
-          "*You already have access to this link... 😅*",
-          ephemeral=True,
-      )
-      return
-
-    ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
-        target_item_id, target_email
-    )
-    if not ok:
-      await interaction.followup.send(
-          f"❌ Lỗi hệ thống Drive: `{is_folder_or_err}`", ephemeral=True
-      )
-      return
-
-    if not is_admin:
-      user_limits[user_id]["count"] += 1
-    mark_access_granted(user_id, target_item_id)
-
-    remaining_val = (
-        "∞"
-        if is_admin
-        else max(0, actual_limit - user_limits[user_id]["count"])
-    )
-
-    saved_meta = pending_data.get(target_item_id, {})
-    display_name = saved_meta.get("item_name") or item_name
-    display_link = saved_meta.get("drive_link") or web_link
-
-    approved_reply = (
-        "✅ **DRIVE ACCESS APPROVED**\n"
-        f"> > **👤 Approved by:** {user.mention}\n"
-        f"> > **📂 Item:** [{display_name}]({display_link})\n"
-        f"> > **✉️ Email:** `{target_email}`\n"
-        f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
-        f" {reset_left})`"
-    )
-    await interaction.followup.send(approved_reply, ephemeral=True)
-
-    try:
-      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-          ADMIN_DISCORD_ID
-      )
-      if admin_user:
-        approved_at_str = now_vn().strftime("%H:%M - %d/%m/%Y")
-        suspect_tag = " 🚨 *(SUSPECT)*" if is_suspect_user(user_id) else ""
-        admin_log_msg = (
-            "📋 **DRIVE ACCESS STATUS**\n"
-            f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
-            f"> > **📂 Item:** [{display_name}]({display_link})\n"
-            f"> > **📧 Registered email:** `{target_email}`\n"
-            f"> > **🕒 Approved at:** `{approved_at_str}`"
-        )
-        await admin_user.send(admin_log_msg)
-    except Exception as e:
-      print(f"[Admin DM Notification Error]: {e}")
-
-  except Exception as e:
-    print(f"[Button Error]: {e}")
-    try:
-      await interaction.followup.send(
-          f"❌ Đã xảy ra lỗi hệ thống: {e}", ephemeral=True
-      )
-    except Exception:
-      pass
-
-
-class DynamicApproveButton(
-    discord.ui.DynamicItem[discord.ui.Button],
-    template=r"approve_drive:(?P<item_id>[a-zA-Z0-9_-]+)",
-):
-
-  def __init__(self, item_id: str):
-    super().__init__(
-        discord.ui.Button(
-            label="Approve Link",
-            style=discord.ButtonStyle.green,
-            emoji="✅",
-            custom_id=f"approve_drive:{item_id}",
-        )
-    )
-    self.item_id = item_id
-
-  @classmethod
-  async def from_custom_id(
-      cls,
-      interaction: discord.Interaction,
-      item: discord.ui.Button,
-      match: re.Match[str],
-      /,
-  ):
-    return cls(match["item_id"])
-
-  async def callback(self, interaction: discord.Interaction) -> None:
-    await handle_approve_link_interaction(interaction, self.item_id)
-
-
-class PersistentUploadView(discord.ui.View):
-
-  def __init__(self, item_id: str | None = None):
-    super().__init__(timeout=None)
-    self.item_id = item_id
-    if item_id:
-      self.add_item(DynamicApproveButton(item_id))
-    else:
-      btn = discord.ui.Button(
-          label="Approve Link",
-          style=discord.ButtonStyle.green,
-          emoji="✅",
-          custom_id="persistent_upload_approve_v6_ultimate",
-      )
-      btn.callback = self._legacy_callback
-      self.add_item(btn)
-
-  async def _legacy_callback(self, interaction: discord.Interaction) -> None:
-    await handle_approve_link_interaction(interaction, self.item_id)
-
-
-# ================= SỰ KIỆN KHỞI ĐỘNG & LỆNH !RESET =================
 @bot.event
-async def on_ready():
-  await recover_data_from_discord_history()
-  bot.add_dynamic_items(DynamicApproveButton)
-  bot.add_view(PersistentUploadView())
-  bot.add_view(PersistentTicketPanelView())
-  bot.add_view(TicketDecisionView(discord.Object(id=0)))
-  bot.add_view(PremiumRatingView())
-  print(f"🤖 Bot đã sẵn sàng phục vụ với tên: {bot.user}")
+async def on_resumed():
+  touch_gateway_activity()
 
 
-@bot.command(name="reset")
-async def reset_cmd(ctx: commands.Context):
-  if not is_admin_user(ctx.author, ctx.guild):
-    return
-  await ctx.send("⏳ Đang khôi phục lại email và khung upload từ lịch sử...")
-  await recover_data_from_discord_history()
-  user_data = load_user_emails()
-  map_data = load_json(MESSAGE_MAP_FILE)
-  await ctx.send(
-      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email và **{len(map_data)}**"
-      " khung upload đã được lưu."
-  )
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+  touch_gateway_activity()
 
 
 # ================= LỆNH NHÁI LẠI TIN NHẮN & ẢNH (!ngu) =================
 @bot.command(name="ngu")
 async def ngu_cmd(ctx: commands.Context, *, mimic_text: str = ""):
+  touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
 
@@ -1071,6 +80,7 @@ async def ngu_cmd(ctx: commands.Context, *, mimic_text: str = ""):
 # ================= LỆNH ĐÁNH GIÁ PREMIUM (!rate) =================
 @bot.command(name="rate")
 async def rate_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
   try:
@@ -1083,6 +93,7 @@ async def rate_cmd(ctx: commands.Context):
 # ================= LỆNH TICKET MUA PREMIUM (!ticket, !ticketnote, !ticketsave) =================
 @bot.command(name="ticket")
 async def ticket_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
   embed = discord.Embed(
@@ -1098,6 +109,7 @@ async def ticket_cmd(ctx: commands.Context):
 
 @bot.command(name="ticketnote")
 async def ticketnote_cmd(ctx: commands.Context, *, content_text: str = ""):
+  touch_gateway_activity()
   if not isinstance(ctx.channel, discord.DMChannel):
     return
   if not is_admin_user(ctx.author):
@@ -1158,6 +170,7 @@ async def ticketnote_cmd(ctx: commands.Context, *, content_text: str = ""):
 
 @bot.command(name="ticketsave")
 async def ticketsave_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   if not isinstance(ctx.channel, discord.DMChannel):
     return
   if not is_admin_user(ctx.author):
@@ -1193,6 +206,7 @@ async def ticketsave_cmd(ctx: commands.Context):
 # ================= LỆNH !SUSPECT & !CHANGE =================
 @bot.command(name="suspect")
 async def suspect_cmd(ctx: commands.Context, target_id: str | None = None):
+  touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
   if not target_id or not target_id.strip().isdigit():
@@ -1220,6 +234,7 @@ async def change_email_cmd(
     member: discord.Member | None = None,
     new_email: str | None = None,
 ):
+  touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
   email_pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
@@ -1249,6 +264,7 @@ async def change_email_cmd(
 # ================= LỆNH !UPLOAD (LẦN 1: HỎI THÔNG TIN | LẦN 2: ĐĂNG KHUNG Ở KÊNH BẤT KỲ) =================
 @bot.command(name="upload")
 async def upload_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   if not can_upload_drive(ctx.author, ctx.guild):
     return
 
@@ -1369,6 +385,7 @@ async def upload_cmd(ctx: commands.Context):
 # ================= LỆNH !TEASER & !TEASER2 =================
 @bot.command(name="teaser")
 async def teaser_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   await ctx.send(
       "📸 Vui lòng gửi từ **1 đến 10 tấm ảnh** cho bài Teaser (gửi xong, gõ"
       " **done** hoặc gửi văn bản luôn):"
@@ -1429,6 +446,7 @@ async def teaser_cmd(ctx: commands.Context):
 
 @bot.command(name="teaser2")
 async def teaser2_cmd(ctx: commands.Context):
+  touch_gateway_activity()
   data = load_json(PENDING_TEASER_FILE)
   if not data or "images" not in data:
     await ctx.send(
@@ -1452,6 +470,7 @@ async def teaser2_cmd(ctx: commands.Context):
 # ================= TỰ CẬP NHẬT REALTIME & XỬ LÝ TIN NHẮN =================
 @bot.event
 async def on_message(message: discord.Message):
+  touch_gateway_activity()
   content = (message.content or "").strip()
   email_pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
 
@@ -1604,6 +623,7 @@ token = os.environ["DISCORD_TOKEN"].strip()
 
 while True:
   try:
+    bot_ever_ready = False
     bot.run(token)
   except discord.errors.HTTPException as e:
     if e.status == 429:
