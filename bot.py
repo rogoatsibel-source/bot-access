@@ -1069,7 +1069,8 @@ async def reset_cmd(ctx: commands.Context):
 # ================= WATCHDOG CHỐNG TREO / MẤT KẾT NỐI GATEWAY =================
 last_gateway_activity = time.time()
 bot_ever_ready = False
-WATCHDOG_TIMEOUT_SECONDS = 180
+WATCHDOG_CHECK_INTERVAL = 15
+WATCHDOG_TIMEOUT_SECONDS = 60
 
 
 def touch_gateway_activity() -> None:
@@ -1077,17 +1078,37 @@ def touch_gateway_activity() -> None:
   last_gateway_activity = time.time()
 
 
+def _is_gateway_unhealthy() -> tuple[bool, str]:
+  if not bot_ever_ready:
+    return False, ""
+  if bot.is_closed():
+    return True, "bot.is_closed() == True"
+
+  ws = getattr(bot, "ws", None)
+  if ws is None:
+    return True, "bot.ws is None"
+  if getattr(ws, "closed", False):
+    return True, "bot.ws.closed == True"
+
+  latency = bot.latency
+  if latency is None or latency != latency or latency > 30.0:
+    return True, f"abnormal latency={latency}"
+
+  idle_time = time.time() - last_gateway_activity
+  if idle_time > WATCHDOG_TIMEOUT_SECONDS:
+    return True, f"idle_time={int(idle_time)}s > {WATCHDOG_TIMEOUT_SECONDS}s"
+
+  return False, ""
+
+
 def _gateway_watchdog_loop() -> None:
   while True:
-    time.sleep(30)
-    if not bot_ever_ready:
-      continue
-    idle_time = time.time() - last_gateway_activity
-    if bot.is_closed() or idle_time > WATCHDOG_TIMEOUT_SECONDS:
+    time.sleep(WATCHDOG_CHECK_INTERVAL)
+    unhealthy, reason = _is_gateway_unhealthy()
+    if unhealthy:
       print(
-          "⚠️ [Watchdog] Phát hiện bot mất kết nối / treo quá"
-          f" {int(idle_time)}s (closed={bot.is_closed()}), tự khởi động lại"
-          " tiến trình..."
+          f"⚠️ [Watchdog] Phát hiện Gateway bất thường ({reason}), tự khởi động"
+          " lại tiến trình..."
       )
       os._exit(1)
 
