@@ -59,7 +59,6 @@ TICKET_FILE = "ticket_config.json"
 TICKET_QR_FILE = "ticket_qr.png"
 GRANTED_LOG_FILE = "granted_drive_history.json"
 WELCOME_LOG_FILE = "welcome_stage_log.json"
-BUYER_COUNTER_FILE = "buyer_counter_state.json"
 
 ADMIN_DISCORD_ID = 1147472701410263041
 SUPPLIER_ROLE_NAME = "Supplier"
@@ -269,14 +268,19 @@ async def _get_guild_text_channel(
   return channel if isinstance(channel, discord.TextChannel) else None
 
 
-def _get_next_buyer_ordinal_and_date() -> tuple[str, str]:
-  state = load_json(BUYER_COUNTER_FILE)
-  current_count = int(state.get("count", 0) or 0)
-  next_number = current_count + 1
-  state["count"] = next_number
-  save_json(BUYER_COUNTER_FILE, state)
+def _get_buyer_ordinal_from_premium_role(member: discord.Member) -> tuple[str, str]:
+  premium_members = [
+      m
+      for m in member.guild.members
+      if not m.bot and _has_role_case_insensitive(m, PREMIUM_ROLE_NAME)
+  ]
+  premium_count = len(premium_members)
+  if _has_role_case_insensitive(member, PREMIUM_ROLE_NAME):
+    buyer_number = max(1, premium_count)
+  else:
+    buyer_number = premium_count + 1
   date_str = now_vn().strftime("%d/%m/%Y")
-  return format_ordinal(next_number), date_str
+  return format_ordinal(buyer_number), date_str
 
 
 async def _send_stage_welcome(member: discord.Member, stage: str) -> None:
@@ -286,7 +290,7 @@ async def _send_stage_welcome(member: discord.Member, stage: str) -> None:
     )
     if not channel:
       return
-    ordinal_str, date_str = _get_next_buyer_ordinal_and_date()
+    ordinal_str, date_str = _get_buyer_ordinal_from_premium_role(member)
     text = f"**🎉  Welcome to the {ordinal_str} Buyer ({date_str})** {member.mention}"
   else:
     channel = await _get_guild_text_channel(
@@ -348,17 +352,14 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 
 
 # ================= KHÔI PHỤC DỮ LIỆU TỪ LỊCH SỬ DISCORD =================
-async def recover_data_from_discord_history() -> tuple[int, int, int]:
+async def recover_data_from_discord_history() -> tuple[int, int]:
   recovered_emails = 0
   recovered_uploads = 0
-  recovered_buyers = 0
 
   user_data = load_user_emails()
   map_data = load_json(MESSAGE_MAP_FILE)
   pending_data = load_json(PENDING_UPLOAD_FILE)
   bonus_data = load_json(BONUS_FILE)
-  welcome_log = load_json(WELCOME_LOG_FILE)
-  buyer_state = load_json(BUYER_COUNTER_FILE)
 
   email_channel = bot.get_channel(SHOW_EMAIL_CHANNEL_ID)
   if email_channel is None:
@@ -391,31 +392,17 @@ async def recover_data_from_discord_history() -> tuple[int, int, int]:
     except Exception as e:
       print(f"[Recover Email History Error]: {e}")
 
-  buyer_welcome_pattern = re.compile(
-      r"Welcome to the\s+\d+(?:st|nd|rd|th)\s+Buyer", re.IGNORECASE
+  item_md_pattern = re.compile(
+      r"\*\*📂 Item:\*\*\s*\[([^\]]+)\]\((https?://[^\)]+)\)"
   )
-  scanned_buyer_msgs = 0
+  change_pattern = re.compile(
+      r"EMAIL UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*📧 Current:\*\*\s*`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
+  )
+  limit_pattern = re.compile(
+      r"APPROVAL LIMIT UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*🔢 New limit:\*\*\s*`(\d+)`"
+  )
 
   for guild in bot.guilds:
-    buyer_ch = await _get_guild_text_channel(guild, BUYER_WELCOME_CHANNEL_ID)
-    if buyer_ch:
-      perms = buyer_ch.permissions_for(guild.me)
-      if perms.read_message_history and perms.view_channel:
-        try:
-          async for msg in buyer_ch.history(limit=500, oldest_first=True):
-            text = msg.content or ""
-            if msg.author.bot and buyer_welcome_pattern.search(text):
-              scanned_buyer_msgs += 1
-              for m_uid in re.findall(r"<@!?(\d+)>", text):
-                stages = welcome_log.get(m_uid, [])
-                if not isinstance(stages, list):
-                  stages = []
-                if "buyer" not in stages:
-                  stages.append("buyer")
-                  welcome_log[m_uid] = stages
-        except Exception as e:
-          print(f"[Recover Buyer Welcome Error]: {e}")
-
     for channel in guild.text_channels:
       perms = channel.permissions_for(guild.me)
       if not perms.read_message_history or not perms.view_channel:
@@ -453,23 +440,16 @@ async def recover_data_from_discord_history() -> tuple[int, int, int]:
       except Exception as e:
         print(f"[Recover Channel {channel.name} Error]: {e}")
 
-  prev_buyer_count = int(buyer_state.get("count", 0) or 0)
-  final_buyer_count = max(prev_buyer_count, scanned_buyer_msgs)
-  recovered_buyers = final_buyer_count
-  buyer_state["count"] = final_buyer_count
-
   save_user_emails(user_data)
   save_json(MESSAGE_MAP_FILE, map_data)
   save_json(PENDING_UPLOAD_FILE, pending_data)
   save_json(BONUS_FILE, bonus_data)
-  save_json(WELCOME_LOG_FILE, welcome_log)
-  save_json(BUYER_COUNTER_FILE, buyer_state)
 
   print(
       f"♻️ Đã đồng bộ từ lịch sử Discord: {len(user_data)} email,"
-      f" {len(map_data)} khung upload, {final_buyer_count} buyer."
+      f" {len(map_data)} khung upload."
   )
-  return recovered_emails, recovered_uploads, recovered_buyers
+  return recovered_emails, recovered_uploads
 
 
 # ================= GOOGLE DRIVE API =================
@@ -1076,19 +1056,15 @@ async def reset_cmd(ctx: commands.Context):
     touch_gateway_activity()
   if not is_admin_user(ctx.author, ctx.guild):
     return
-  await ctx.send(
-      "⏳ Đang khôi phục lại email, khung upload và thứ tự Buyer từ lịch sử..."
-  )
-  _, _, buyer_total = await recover_data_from_discord_history()
+  await ctx.send("⏳ Đang khôi phục lại email và khung upload từ lịch sử...")
+  await recover_data_from_discord_history()
   user_data = load_user_emails()
   map_data = load_json(MESSAGE_MAP_FILE)
-  next_ordinal = format_ordinal(buyer_total + 1)
   await ctx.send(
-      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email, **{len(map_data)}**"
-      f" khung upload và **{buyer_total}** Buyer đã ghi nhận (Buyer tiếp theo:"
-      f" **{next_ordinal}**)."
+      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email và **{len(map_data)}**"
+      " khung upload đã được lưu."
   )
-  
+
 
 # ================= WATCHDOG CHỐNG TREO / MẤT KẾT NỐI GATEWAY =================
 last_gateway_activity = time.time()
